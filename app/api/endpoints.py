@@ -131,6 +131,7 @@ async def parser(
 
 
 periodic_task_running = False
+stop_flag_dict = {"should_stop": False}
 periodic_task_event = asyncio.Event()
 
 
@@ -148,35 +149,22 @@ async def run_periodic(
         )
 
     periodic_task_event.clear()
+    stop_flag_dict["should_stop"] = False
     periodic_task_running = True
 
     async def periodic_check():
-
         global periodic_task_running
 
         print(f"Запущена периодическая проверка цен (интервал: {CHEK_INTERVAL} секунд)")
 
         while periodic_task_running:
             try:
-                print("НАЧАЛО ПРОВЕРКИ")
 
                 monitor = PriceMonitor()
-                await monitor.start()
-
-                for page_num in range(1, PAGES + 1):
-
-                    if not periodic_task_running:
-                        break
-
-                    url = f"{monitor.category_url}?p={page_num}"
-                    await monitor.load_page(url)
-                    await monitor.check_all_prices(db)
-                    await asyncio.sleep(1)
-
-                await monitor.close()
+                await monitor.check_all_prices(db, stop_flag_ref=stop_flag_dict)
 
                 if periodic_task_running:
-                    print(f"Проверка завершена. Следующий запуск через {CHEK_INTERVAL} секунд...")
+                    print(f"Проверка завершена. Следующий запуск через {CHEK_INTERVAL} секунд.")
 
             except Exception as e:
                 print(f"Ошибка при проверке: {e}")
@@ -188,7 +176,6 @@ async def run_periodic(
                         timeout=CHEK_INTERVAL
                     )
                     break
-
                 except asyncio.TimeoutError:
                     continue
 
@@ -206,7 +193,7 @@ async def run_periodic(
 
 @router.post("/stop-periodic", status_code=200)
 async def stop_periodic():
-    global periodic_task_running, periodic_task_event
+    global periodic_task_running, periodic_task_event, stop_flag_dict
 
     if not periodic_task_running:
         raise HTTPException(
@@ -214,6 +201,8 @@ async def stop_periodic():
             detail="Периодическая проверка не запущена"
         )
 
+    print("Остановка периодической проверки")
+    stop_flag_dict["should_stop"] = True
     periodic_task_running = False
     periodic_task_event.set()
 
@@ -230,17 +219,15 @@ async def run_background_task(
     db: AsyncSession = Depends(get_db)
 ):
     async def check_task():
+        print("НАЧАЛО ПРОВЕРКИ")
         monitor = PriceMonitor()
         try:
-            await monitor.start()
-            print("НАЧАЛО ПРОВЕРКИ")
-            for page_num in range(1, PAGES + 1):
-                url = f"{monitor.category_url}?p={page_num}"
-                await monitor.load_page(url)
-                await monitor.check_all_prices(db)
-                await asyncio.sleep(1)
+            await monitor.check_all_prices(db)
+            print("Принудительная проверка завершена")
+        except Exception as e:
+            print(f"Ошибка при принудительной проверке: {e}")
         finally:
-            await monitor.close()
+            pass
 
     background_tasks.add_task(check_task)
-    return {"message": "Проверка цен в фоне запущена"}
+    return {"message": "Принудительная проверка цен запущена"}

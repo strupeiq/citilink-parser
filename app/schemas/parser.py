@@ -86,8 +86,7 @@ class CitilinkParser:
                     saved_count += 1
                     print(f"Добавлен новый товар: {name}")
 
-            except Exception as e:
-                print(f"Ошибка при парсинге карточки: {e}")
+            except Exception:
                 continue
 
         if saved_count > 0:

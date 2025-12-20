@@ -1,3 +1,4 @@
+import asyncio
 from app.services.product_service import send_product_event
 from sqlmodel import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,79 +37,82 @@ class PriceMonitor:
             timeout=15_000
         )
 
-    async def check_all_prices(self, db: AsyncSession) -> None:
-        cards = await self.page.query_selector_all(
-            '[data-meta-name="SnippetProductVerticalLayout"]',
-        )
+    async def check_all_prices(self, db: AsyncSession, stop_flag_ref=None) -> None:
+        print("Проверка цен запущена.")
 
-        saved_count = 0
-        for card in cards:
+        stmt = select(ProductModel)
+        result = await db.execute(stmt)
+        tablets = result.scalars().all()
+
+        if not tablets:
+            print("Нет товаров для проверки")
+            return
+
+        print(f"Всего товаров: {len(tablets)}")
+
+        playwright = await async_playwright().start()
+        browser = await playwright.chromium.launch(headless=True)
+        context = await browser.new_context()
+        changes_count = 0
+
+        for i, tablet in enumerate(tablets):
+            if stop_flag_ref and stop_flag_ref.get("should_stop"):
+                if changes_count > 0:
+                    await db.commit()
+                print(f"Изменений в цене: {changes_count}")
+                print("Получен сигнал остановки.")
+                break
+            print(f"\nПроверка: {tablet.title}")
+
+            page = await context.new_page()
+            await page.goto(tablet.url)
+
             try:
-                name_el = await card.query_selector(
-                    '[data-meta-name="Snippet__title"]')
-                if not name_el:
-                    continue
-                name = (await name_el.inner_text()).strip()
-                if not name:
-                    continue
+                await page.wait_for_selector(
+                    '[data-meta-name="PriceBlock__price"]',
+                    timeout=5000)
+                price_element = await page.query_selector('[data-meta-price]')
 
-                link_el = await card.query_selector('a[href*="/product/"]')
-                if not link_el:
-                    continue
-                href = await link_el.get_attribute("href")
-                if not href:
-                    continue
-                link = self.BASE_URL + href
+                if price_element:
+                    price_text = await price_element.text_content()
+                    if price_text:
+                        price_cleaned = ''.join(filter(str.isdigit, price_text))
+                        if price_cleaned:
+                            current_price = int(price_cleaned)
 
-                price_el = await card.query_selector("[data-meta-price]")
-                if not price_el:
-                    continue
-                price_str = await price_el.get_attribute("data-meta-price")
-                if not price_str:
-                    continue
-                try:
-                    price_clean = price_str.replace(
-                        ' ', '').replace(
-                            '\xa0', '').replace(
-                                ',', '.')
-                    price = int(price_clean)
-                except ValueError:
-                    continue
+                            if current_price != tablet.price:
+                                old_price = tablet.price
+                                change_amount = current_price - old_price
+                                if change_amount < 0:
+                                    event_type = "depreciate"
+                                    action = "упала"
+                                if change_amount > 0:
+                                    event_type = "rise"
+                                    action = "поднялась"
+                                tablet.price = current_price
+                                extra_data = {
+                                    "message": f"Цена товара '{tablet.title}' {action} на {abs(change_amount):,} руб.",
+                                    "old_price": old_price,
+                                    "new_price": current_price,
+                                    "change_amount": change_amount,
+                                    "action": action
+                                }
+                                changes_count += 1
+                                await send_product_event(event_type,
+                                                        tablet,
+                                                        extra_data)
+                            else:
+                                print(f"  Цена без изменений: {current_price} руб.")
 
-                stmt = select(ProductModel).where(ProductModel.url == link)
-                result = await db.execute(stmt)
-                existing_product = result.scalar_one_or_none()
+            except Exception as e:
+                print(f"  Ошибка: {e}")
 
-                if existing_product:
+            await page.close()
+            await asyncio.sleep(0.5)
 
-                    if existing_product.price != price:
-                        old_price = existing_product.price
-                        change_amount = price - old_price
-                        if change_amount < 0:
-                            event_type = "depreciate"
-                            action = "упала"
-                        if change_amount > 0:
-                            event_type = "rise"
-                            action = "поднялась"
-                        existing_product.price = price
-                        saved_count += 1
-                        extra_data = {
-                            "message": f"Цена товара '{name}' {action} на {abs(change_amount):,} руб.",
-                            "old_price": old_price,
-                            "new_price": price,
-                            "change_amount": change_amount,
-                            "action": action
-                        }
-                        await send_product_event(event_type,
-                                                 existing_product,
-                                                 extra_data)
-                else:
-                    continue
-            except Exception:
-                continue
-
-        if saved_count > 0:
+        if changes_count > 0:
             await db.commit()
-            print(f"Изменений в цене: {saved_count}")
-        else:
-            print("Нет изменений в цене")
+            print(f"Изменений в цене: {changes_count}")
+        await browser.close()
+        await playwright.stop()
+        print("\nПроверка завершена!")
